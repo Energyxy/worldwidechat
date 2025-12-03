@@ -1,0 +1,184 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    
+    // ============================================
+    // HELPER FUNCTIONS
+    // ============================================
+    
+    // Check if user is authenticated
+    function isSignedIn() {
+      return request.auth != null;
+    }
+    
+    // Check if user is the owner of a document
+    function isOwner(uid) {
+      return isSignedIn() && request.auth.uid == uid;
+    }
+    
+    // Check if user is a member of a list
+    function isMember(memberIds) {
+      return isSignedIn() && request.auth.uid in memberIds;
+    }
+    
+    // Secure Rate limiting: Enforce that the user updates their own timestamp
+    function isSecureRateLimit() {
+      let userData = get(/databases/$(database)/documents/users/$(request.auth.uid)).data;
+      let lastMessageTime = userData.get('lastMessageTime', timestamp.value(0));
+      let messageCount = userData.get('messageCount', 0);
+      let oneMinuteAgo = request.time - duration.value(60, 's');
+      
+      // 1. Check the previous state (Rate Limit Check)
+      let isNotSpamming = lastMessageTime < oneMinuteAgo || messageCount < 10;
+      
+      // 2. Enforce that the batch INCLUDES an update to the user's lastMessageTime
+      // This prevents the "client-side trust" issue where they just don't update the timestamp.
+      let userAfter = getAfter(/databases/$(database)/documents/users/$(request.auth.uid)).data;
+      let isUpdatingTimestamp = userAfter.lastMessageTime == request.time;
+      
+      return isNotSpamming && isUpdatingTimestamp;
+    }
+
+    // Validate message content
+    function isValidMessage(data) {
+      return data.text is string 
+        && data.text.size() > 0 
+        && data.text.size() <= 2000
+        && data.uid is string
+        && data.uid == request.auth.uid;
+    }
+    
+    // Validate username format
+    function isValidUsername(username) {
+      return username is string
+        && username.size() >= 3
+        && username.size() <= 20
+        && username.matches('^[a-z0-9_]+$');
+    }
+    
+    // ============================================
+    // USERS COLLECTION
+    // ============================================
+    
+    match /users/{userId} {
+      // Anyone authenticated can read user profiles
+      allow read: if isSignedIn();
+      
+      // Users can only create/update their own profile
+      allow create: if isOwner(userId)
+        && request.resource.data.keys().hasAll(['createdAt', 'preferredLang'])
+        && (!request.resource.data.keys().hasAny(['username']) 
+            || isValidUsername(request.resource.data.username));
+      
+      allow update: if isOwner(userId)
+        && (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['username'])
+            || isValidUsername(request.resource.data.username))
+        && (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['discriminator'])
+            || request.resource.data.discriminator is string);
+      
+      // Users cannot delete their own profile (safety)
+      allow delete: if false;
+      
+      // Subcollections for user preferences
+      match /roomPrefs/{roomId} {
+        allow read, write: if isOwner(userId);
+      }
+      
+      match /dmPrefs/{dmId} {
+        allow read, write: if isOwner(userId);
+      }
+    }
+    
+    // ============================================
+    // ROOMS COLLECTION
+    // ============================================
+    
+    match /rooms/{roomId} {
+      // Anyone authenticated can read rooms
+      allow read: if isSignedIn();
+      
+      // Anyone authenticated can create a room
+      allow create: if isSignedIn()
+        && request.resource.data.name is string
+        && request.resource.data.name.size() > 0
+        && request.resource.data.name.size() <= 100
+        && request.resource.data.createdBy == request.auth.uid; // Must claim ownership
+      
+      // Only the room creator can update
+      allow update: if isSignedIn()
+        && resource.data.createdBy == request.auth.uid // Only owner
+        && request.resource.data.name is string
+        && request.resource.data.name.size() > 0
+        && request.resource.data.name.size() <= 100;
+      
+      // No one can delete rooms (safety)
+      allow delete: if false;
+      
+      // Messages subcollection
+      match /messages/{messageId} {
+        // Anyone in the room can read messages
+        allow read: if isSignedIn();
+        
+        // Users can create messages if not rate limited AND they update their timestamp
+        allow create: if isSignedIn()
+          && isValidMessage(request.resource.data)
+          && isSecureRateLimit();
+        
+        // Users can update/delete their own messages
+        allow update, delete: if isSignedIn() 
+          && resource.data.uid == request.auth.uid;
+      }
+    }
+    
+    // ============================================
+    // DMS COLLECTION
+    // ============================================
+    
+    match /dms/{dmId} {
+      // Only members can read the DM
+      allow read: if isSignedIn() 
+        && isMember(resource.data.memberIds);
+      
+      // Users can create a DM if they are in memberIds
+      allow create: if isSignedIn()
+        && request.resource.data.memberIds is list
+        && request.resource.data.memberIds.size() == 2
+        && request.auth.uid in request.resource.data.memberIds;
+      
+      // Members can update DM metadata (last message, etc.)
+      allow update: if isSignedIn()
+        && isMember(resource.data.memberIds)
+        && request.resource.data.memberIds == resource.data.memberIds; // Can't change members
+      
+      // No one can delete DMs (safety)
+      allow delete: if false;
+      
+      // Messages subcollection
+      match /messages/{messageId} {
+        // Only DM members can read messages
+        allow read: if isSignedIn()
+          && isMember(get(/databases/$(database)/documents/dms/$(dmId)).data.memberIds);
+        
+        // Members can create messages if not rate limited
+        allow create: if isSignedIn()
+          && isMember(get(/databases/$(database)/documents/dms/$(dmId)).data.memberIds)
+          && isValidMessage(request.resource.data)
+          && isNotRateLimited();
+        
+        // Users can update/delete their own messages
+        allow update, delete: if isSignedIn()
+          && resource.data.uid == request.auth.uid;
+      }
+    }
+    
+    // ============================================
+    // DEFAULT DENY
+    // ============================================
+    
+    // Deny all other access by default
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
